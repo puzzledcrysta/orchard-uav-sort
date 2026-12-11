@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orchard-uav-sort"
+version = "0.1.0"
+description = "Hillside orchard plant-protection UAV spraying zone micro-batch ranking and deterministic aggregation service"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+orchard-uav-sort = "orchard_uav_sort.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
