@@ -15,10 +15,12 @@ Layer 2:      +-> canopy_agg        |
                      |              |
 Layer 3:         sortie_rank <------+
                      |
-Layer 4:         zone_audit
-                     |
-Layer 5:         uav_replay
+Layer 4:     sortie_schedule  zone_audit
+                     |              |
+Layer 5:         uav_replay <-------+
 ```
+
+`sortie_schedule` 位于 `sortie_rank` 与 `fleet_ckpt` 之下游、`zone_audit` 之间：它把只读的 `RankedSortieZone` 序列细化为带药箱/续航约束的架次清单，并复用 `fleet_ckpt` 的班次额度账本完成原子确认。它不触碰 `canopy_agg` / `slope_norm` 的精确归约路径，因此五路径位级等价契约保持不变。
 
 入口编排层（`cli.py` 与 `http_api.py`）组合上述子包对外提供命令行子命令与 JSON HTTP 接口，所有运行时均依赖 Python 3.11 标准库（`sqlite3`、`decimal`、`http.server`、`hashlib`、`tracemalloc`、`argparse` 等）。
 
@@ -36,10 +38,17 @@ Layer 5:         uav_replay
 - `zone_audit` 在提交前基于待落盘的排序输出计算规范 SHA-256 对账摘要，并在提交后以持久化状态重算复核；同时检测各山脊分片间的漂移幅度，超阈值或摘要不一致时将架次任务标记为 `HOLD`。
 - `uav_replay` 提供确定性五路径模糊验证、并发回滚脏写重放测试与 `tracemalloc` 峰值内存压测，用于回归校验线性内存占用与状态一致性。
 
-## 4. 后续阶段演进扩展点
+## 4. 架次编排与班次额度
+
+- `sortie_schedule.SortieScheduleService` 是纯函数式规划器：输入 `RankedSortieZone` 与 `PlotCandidate`，按全局优先级键 `(-final_priority, plot_code, mission_query_id)` 归并，采用首次适配（first-fit）确定性打包，输出不可拆分的 `PlannedSortie`、被拒地块及裁定原因、`schedule_digest`。批次边界与到达顺序只影响输入切片，不影响归并后的决策。
+- 截止裁定：`now_ts` 给定时，窗口在下班次前关闭的地块按 `deadline_ts` 提前、叠加 `sortie_count`/单架次能力检查；不可恢复的地块保留在 `deadline_at_risk_plot_codes` 以便调度在窗口关闭前裁定仍可接的地块。
+- `fleet_ckpt` 新增 `shift_quota_ledger` 与 `sortie_bookings`：`confirm_sortie_bookings` 在单个 `BEGIN IMMEDIATE` 事务内按确定性顺序准入，跨连接争用时以退避重试 `BEGIN`，保证两队并发确认合计不超班次额度；`cancel_sortie_booking` 以补偿方式释放额度，回滚权重不影响 `ACTIVE` 架次。
+- 压测：`run_schedule_benchmark` 对比“纯排序基线”与“排序 + 规划 + 确认”两条路径的耗时与 `tracemalloc` 峰值内存，硬性要求均 `<= 2x` 且排序摘要不变。
+
+## 5. 后续阶段演进扩展点
 
 系统在核心契约中预留了三个低耦合的二期演进接缝：
 
-1. **多机型药箱载荷约束接缝**：`sortie_rank.contracts.RankPolicy` 可直接扩展机队载药量与单架次续航约束字段，在不改动 `canopy_agg` 精确归约契约的前提下，将 Top-K 排序升级为带多无人机路径容量分配的架次编排器。
+1. **多机型药箱载荷约束接缝**：`sortie_schedule` 已将 `RankPolicy` 的 Top-K 输出升级为带多无人机容量分配的架次编排器；后续可扩展为异构机队（不同药箱/续航）并引入路径级 TSP 优化，无需改动 `canopy_agg` 精确归约契约。
 2. **动态微气象时序流接缝**：`drift_veto.contracts.WindSafetyPolicy` 与 `plot_intake.contracts.IntakeWindow` 已将风速判据与时间窗截断解耦，后续可接入实时气象站滑动窗口阵风预测序列与湿度蒸发漂移联合模型，无需重写持久化与审计层。
-3. **分布式远端权重仓接缝**：`fleet_ckpt.service.FleetCheckpointStore` 将版本读写、CAS 提交与回滚封装为清晰的服务方法，二期可平滑替换为远端关系型或分布式 Raft 元数据存储实现，同时保留本地 SQLite WAL 作为边缘机巢离线降级缓存。
+3. **分布式远端权重仓接缝**：`fleet_ckpt.service.FleetCheckpointStore` 将版本读写、CAS 提交、回滚与班次额度账本封装为清晰的服务方法，二期可平滑替换为远端关系型或分布式 Raft 元数据存储实现，同时保留本地 SQLite WAL 作为边缘机巢离线降级缓存。

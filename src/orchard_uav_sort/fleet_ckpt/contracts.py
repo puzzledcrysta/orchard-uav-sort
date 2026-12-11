@@ -27,6 +27,15 @@ class RollbackIsolationError(RuntimeError):
     """Raised when rollback state validation detects dirty or inconsistent versions."""
 
 
+class CapacityQuotaError(RuntimeError):
+    """Raised when confirming sorties would overrun the shared per-shift volume/duration quota."""
+
+    def __init__(self, message: str, *, shift_id: str = "", declined_sorties: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.shift_id = shift_id
+        self.declined_sorties = declined_sorties
+
+
 @dataclass(frozen=True)
 class FleetWeightVersion:
     """Immutable snapshot of a versioned UAV spraying zone ranking weight vector."""
@@ -95,6 +104,55 @@ class VetoedPlotRecord:
     veto_reason: str
     quarantine_weight: float
     recorded_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ShiftQuotaLedger:
+    """Aggregate shift-level capacity consumed by all confirmed sorties, across every team."""
+
+    shift_id: str
+    quota_volume_l: float
+    quota_duration_min: float
+    reserved_volume_l: float
+    reserved_duration_min: float
+    confirmed_sortie_count: int
+    status: str
+    updated_at: str
+
+    @property
+    def remaining_volume_l(self) -> float:
+        return round(max(0.0, self.quota_volume_l - self.reserved_volume_l), 6)
+
+    @property
+    def remaining_duration_min(self) -> float:
+        return round(max(0.0, self.quota_duration_min - self.reserved_duration_min), 6)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["remaining_volume_l"] = self.remaining_volume_l
+        data["remaining_duration_min"] = self.remaining_duration_min
+        return data
+
+
+@dataclass(frozen=True)
+class SortieBookingRecord:
+    """One confirmed sortie reservation, keyed by a deterministic idempotency key."""
+
+    booking_key: str
+    shift_id: str
+    team_id: str
+    sortie_id: str
+    mission_query_id: str
+    plot_codes: tuple[str, ...]
+    volume_l: float
+    duration_min: float
+    priority_score: float
+    status: str
+    accepted_at: str
+    rolled_back_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

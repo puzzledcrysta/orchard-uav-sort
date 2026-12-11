@@ -34,6 +34,11 @@ class PlotCandidate:
     is_buffer_pad: bool
     dispatch_ts: int
     ridge_sector: str = "default_ridge"
+    # Scheduling inputs. ``None`` means "derive from acreage_weight, ferry_distance_m,
+    # and the active SortieCapacityPolicy" so existing callers remain source compatible.
+    deadline_ts: int | None = None
+    spray_volume_l: float | None = None
+    flight_duration_min: float | None = None
 
     def canonical_key(self) -> tuple[str, str]:
         return (self.mission_query_id, self.plot_code)
@@ -61,6 +66,9 @@ class PlotCandidate:
             ferry_distance_m=float(p["ferry_distance_m"]), humidity_pct=float(p["humidity_pct"]),
             priority_score=float(p.get("priority_score", 0.0)), acreage_weight=float(p.get("acreage_weight", 1.0)),
             is_buffer_pad=bool(p.get("is_buffer_pad", False)), dispatch_ts=int(p.get("dispatch_ts", 0)),
+            deadline_ts=None if p.get("deadline_ts") is None else int(p["deadline_ts"]),
+            spray_volume_l=None if p.get("spray_volume_l") is None else float(p["spray_volume_l"]),
+            flight_duration_min=None if p.get("flight_duration_min") is None else float(p["flight_duration_min"]),
         )
 
 

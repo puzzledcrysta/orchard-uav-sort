@@ -10,19 +10,46 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from orchard_uav_sort.drift_veto import WindSafetyPolicy
-from orchard_uav_sort.fleet_ckpt import FleetCheckpointStore, OptimisticLockError, VersionNotFoundError
+from orchard_uav_sort.fleet_ckpt import (
+    CapacityQuotaError,
+    FleetCheckpointStore,
+    OptimisticLockError,
+    VersionNotFoundError,
+)
 from orchard_uav_sort.plot_intake import IntakeWindow, PlotCandidate
 from orchard_uav_sort.sortie_rank import EXECUTION_MODES, RankPolicy, SortieRankService
+from orchard_uav_sort.sortie_schedule import SortieCapacityPolicy, SortieScheduleService
 from orchard_uav_sort.zone_audit import AuditThresholds, ZoneAuditService
 
 ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and active weight version probe"},
     {"method": "GET", "path": "/routes", "summary": "Registered HTTP API route list"},
     {"method": "POST", "path": "/api/orchard/sort", "summary": "Deterministic micro-batch ranking and optional commit"},
+    {"method": "POST", "path": "/api/orchard/schedule", "summary": "Capacity-constrained sortie planning and atomic shift booking"},
+    {"method": "GET", "path": "/api/orchard/shift", "summary": "Inspect shift quota ledger and confirmed sortie bookings"},
     {"method": "GET", "path": "/api/orchard/versions", "summary": "List ranking weight versions and checkpoints"},
     {"method": "POST", "path": "/api/orchard/rollback", "summary": "Atomically roll back active ranking weights"},
     {"method": "GET", "path": "/api/orchard/audit", "summary": "Inspect recent commits and vetoed plots"},
 )
+
+
+def _capacity_policy_from_payload(payload: dict[str, Any]) -> SortieCapacityPolicy:
+    raw = payload.get("capacity") if isinstance(payload.get("capacity"), dict) else payload
+    volume_quota = raw.get("shift_volume_quota_l")
+    duration_quota = raw.get("shift_duration_quota_min")
+    return SortieCapacityPolicy(
+        tank_capacity_l=float(raw.get("tank_capacity_l", 20.0)),
+        endurance_min=float(raw.get("endurance_min", 25.0)),
+        liters_per_acre=float(raw.get("liters_per_acre", 1.2)),
+        minutes_per_acre=float(raw.get("minutes_per_acre", 0.9)),
+        ferry_speed_m_per_s=float(raw.get("ferry_speed_m_per_s", 8.0)),
+        sortie_overhead_min=float(raw.get("sortie_overhead_min", 2.0)),
+        max_sorties_per_shift=int(raw.get("max_sorties_per_shift", 16)),
+        shift_volume_quota_l=None if volume_quota is None else float(volume_quota),
+        shift_duration_quota_min=None if duration_quota is None else float(duration_quota),
+        deadline_guard_s=int(raw.get("deadline_guard_s", 0)),
+        next_shift_gap_s=int(raw.get("next_shift_gap_s", 1800)),
+    )
 
 
 class OrchardHttpApplication:
@@ -32,6 +59,7 @@ class OrchardHttpApplication:
         self.store = store
         self.rank_service = SortieRankService()
         self.audit_service = ZoneAuditService()
+        self.schedule_service = SortieScheduleService(store)
 
     def _parse_json_body(self, body_bytes: bytes | None) -> dict[str, Any]:
         if not body_bytes:
@@ -102,6 +130,55 @@ class OrchardHttpApplication:
         )
         return HTTPStatus.OK, {"status": "rolled_back", "active_version": restored.to_dict()}
 
+    def _handle_schedule(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_candidates = payload.get("candidates")
+        if not isinstance(raw_candidates, list) or not raw_candidates:
+            return HTTPStatus.BAD_REQUEST, {"error": "candidates must be a non-empty JSON list"}
+        mode = str(payload.get("execution_mode", "micro_batch"))
+        if mode not in EXECUTION_MODES:
+            return HTTPStatus.BAD_REQUEST, {"error": f"execution_mode must be one of {list(EXECUTION_MODES)}"}
+
+        candidates = [PlotCandidate.from_dict(item) for item in raw_candidates]
+        cutoff_raw = payload.get("cutoff_ts")
+        window = IntakeWindow(None if cutoff_raw is None else int(cutoff_raw),
+                              micro_batch_size=int(payload.get("micro_batch_size", 4)))
+        rank_policy = RankPolicy(top_k=int(payload.get("top_k", len(candidates))),
+                                 max_grad_norm=float(payload.get("max_grad_norm", 1.0)))
+        policy = _capacity_policy_from_payload(payload)
+        shift_id = str(payload.get("shift_id", "SHIFT-1"))
+        team_id = str(payload.get("team_id", "TEAM-1"))
+        now_raw = payload.get("now_ts")
+        now_ts = None if now_raw is None else int(now_raw)
+
+        result = self.rank_service.execute_mission_ranking(
+            candidates, self.store, window=window, rank_policy=rank_policy, execution_mode=mode
+        )
+        plan = self.schedule_service.plan_schedule(
+            result.ranked_zones, candidates, policy, shift_id=shift_id, now_ts=now_ts
+        )
+        response: dict[str, Any] = {
+            "ranking": result.to_summary_dict(),
+            "schedule": plan.to_dict(),
+        }
+        if bool(payload.get("confirm", False)):
+            confirmation = self.schedule_service.confirm_shift_plan(
+                plan, self.store, team_id=team_id,
+                weight_version=result.base_weight_version, shift_id=shift_id,
+                allow_partial=payload.get("allow_partial", True),
+            )
+            response["confirmation"] = confirmation.to_dict()
+        return HTTPStatus.OK, response
+
+    def _handle_shift(self, shift_id: str | None) -> tuple[int, dict[str, Any]]:
+        ledger = self.store.get_shift_ledger(shift_id) if shift_id else None
+        bookings = self.store.list_sortie_bookings(shift_id=shift_id)
+        return HTTPStatus.OK, {
+            "shift_id": shift_id,
+            "ledger": None if ledger is None else ledger.to_dict(),
+            "bookings": [b.to_dict() for b in bookings],
+            "active_bookings": [b.to_dict() for b in bookings if b.status == "ACTIVE"],
+        }
+
     def dispatch(self, method: str, raw_path: str, body_bytes: bytes | None = None) -> tuple[int, dict[str, Any]]:
         """Direct in-process request dispatcher for both ThreadingHTTPServer and unit tests."""
         parsed = urlparse(raw_path)
@@ -130,11 +207,20 @@ class OrchardHttpApplication:
                     "commits": [c.to_dict() for c in self.store.list_commits(limit=lim)],
                     "vetoed_plots": [v.to_dict() for v in self.store.list_vetoed_plots(mission_query_id=mid, limit=lim)],
                 }
+            if upper == "GET" and path == "/api/orchard/shift":
+                return self._handle_shift(query.get("shift_id", [None])[0])
             if upper == "POST" and path == "/api/orchard/sort":
                 return self._handle_sort(self._parse_json_body(body_bytes))
+            if upper == "POST" and path == "/api/orchard/schedule":
+                return self._handle_schedule(self._parse_json_body(body_bytes))
             if upper == "POST" and path == "/api/orchard/rollback":
                 return self._handle_rollback(self._parse_json_body(body_bytes))
             return HTTPStatus.NOT_FOUND, {"error": f"route not found: {upper} {path}"}
+        except CapacityQuotaError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": str(exc), "code": "shift_capacity_exceeded",
+                "shift_id": exc.shift_id, "declined_sorties": list(exc.declined_sorties),
+            }
         except OptimisticLockError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": "optimistic_lock_conflict"}
         except VersionNotFoundError as exc:

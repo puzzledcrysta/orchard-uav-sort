@@ -7,19 +7,25 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
 from .contracts import (
     DEFAULT_FEATURE_WEIGHTS,
+    CapacityQuotaError,
     CommitRecord,
     FleetWeightVersion,
     OptimisticLockError,
     RollbackIsolationError,
+    ShiftQuotaLedger,
+    SortieBookingRecord,
     SortieCheckpoint,
     VersionNotFoundError,
     VetoedPlotRecord,
 )
+
+CAPACITY_TICK_SCALE = 1_000_000
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS fleet_weight_versions (
@@ -47,7 +53,27 @@ CREATE TABLE IF NOT EXISTS vetoed_plots (
     plot_code TEXT NOT NULL, ridge_sector TEXT NOT NULL, wind_gust_ms REAL NOT NULL,
     veto_reason TEXT NOT NULL, quarantine_weight REAL NOT NULL, recorded_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS shift_quota_ledger (
+    shift_id TEXT PRIMARY KEY, quota_volume_ticks INTEGER NOT NULL, quota_duration_ticks INTEGER NOT NULL,
+    reserved_volume_ticks INTEGER NOT NULL, reserved_duration_ticks INTEGER NOT NULL,
+    confirmed_sortie_count INTEGER NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sortie_bookings (
+    booking_key TEXT PRIMARY KEY, shift_id TEXT NOT NULL, team_id TEXT NOT NULL,
+    sortie_id TEXT NOT NULL, mission_query_id TEXT NOT NULL, plot_codes_json TEXT NOT NULL,
+    volume_ticks INTEGER NOT NULL, duration_ticks INTEGER NOT NULL, priority_score REAL NOT NULL,
+    weight_version INTEGER NOT NULL, status TEXT NOT NULL, accepted_at TEXT NOT NULL,
+    rolled_back_at TEXT
+);
 """
+
+
+def _to_ticks(value: float) -> int:
+    return int(round(float(value) * CAPACITY_TICK_SCALE))
+
+
+def _from_ticks(ticks: int) -> float:
+    return round(int(ticks) / CAPACITY_TICK_SCALE, 6)
 
 
 def _utc_now_iso() -> str:
@@ -88,6 +114,24 @@ class FleetCheckpointStore:
                     (1, 0, json.dumps(DEFAULT_FEATURE_WEIGHTS, sort_keys=True), 0.5, 0, 0.05, 1,
                      "BOOTSTRAP", _weight_digest(DEFAULT_FEATURE_WEIGHTS, 0.5, 0), now),
                 )
+
+    def _begin_immediate(self) -> None:
+        """Open an IMMEDIATE transaction, retrying briefly on cross-connection contention.
+
+        SQLite ``busy_timeout`` does not cover ``BEGIN IMMEDIATE`` lock acquisition in
+        every build; two teams confirming against the same WAL file must both make
+        progress, so we retry the contended BEGIN rather than surfacing a transient
+        "database is locked".
+        """
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.005)
 
     def _row_to_version(self, r: sqlite3.Row) -> FleetWeightVersion:
         return FleetWeightVersion(
@@ -150,7 +194,7 @@ class FleetCheckpointStore:
         if not idempotency_key or not idempotency_key.strip():
             raise ValueError("idempotency_key must be non-empty")
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate()
             try:
                 existing = self._conn.execute(
                     "SELECT * FROM mission_commit_log WHERE idempotency_key = ?", (idempotency_key,)
@@ -212,7 +256,7 @@ class FleetCheckpointStore:
     ) -> FleetWeightVersion:
         """Atomically pin an earlier weight version active and isolate descendant checkpoints."""
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
+            self._begin_immediate()
             try:
                 target = self._conn.execute(
                     "SELECT * FROM fleet_weight_versions WHERE version = ?", (int(target_version),)
@@ -283,6 +327,264 @@ class FleetCheckpointStore:
                 )
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # Shift capacity ledger and atomic sortie booking journal
+    # ------------------------------------------------------------------
+
+    def _row_to_ledger(self, r: sqlite3.Row) -> ShiftQuotaLedger:
+        return ShiftQuotaLedger(
+            shift_id=str(r["shift_id"]),
+            quota_volume_l=_from_ticks(r["quota_volume_ticks"]),
+            quota_duration_min=_from_ticks(r["quota_duration_ticks"]),
+            reserved_volume_l=_from_ticks(r["reserved_volume_ticks"]),
+            reserved_duration_min=_from_ticks(r["reserved_duration_ticks"]),
+            confirmed_sortie_count=int(r["confirmed_sortie_count"]),
+            status=str(r["status"]),
+            updated_at=str(r["updated_at"]),
+        )
+
+    def _row_to_booking(self, r: sqlite3.Row) -> SortieBookingRecord:
+        return SortieBookingRecord(
+            booking_key=str(r["booking_key"]), shift_id=str(r["shift_id"]), team_id=str(r["team_id"]),
+            sortie_id=str(r["sortie_id"]), mission_query_id=str(r["mission_query_id"]),
+            plot_codes=tuple(json.loads(r["plot_codes_json"])),
+            volume_l=_from_ticks(r["volume_ticks"]), duration_min=_from_ticks(r["duration_ticks"]),
+            priority_score=float(r["priority_score"]), status=str(r["status"]),
+            accepted_at=str(r["accepted_at"]),
+            rolled_back_at=None if r["rolled_back_at"] is None else str(r["rolled_back_at"]),
+        )
+
+    def get_shift_ledger(self, shift_id: str) -> ShiftQuotaLedger | None:
+        """Return the persisted aggregate quota ledger for a shift, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM shift_quota_ledger WHERE shift_id = ?", (str(shift_id),)
+            ).fetchone()
+            return None if row is None else self._row_to_ledger(row)
+
+    def ensure_shift_ledger(
+        self, shift_id: str, quota_volume_l: float, quota_duration_min: float
+    ) -> ShiftQuotaLedger:
+        """Create the shift ledger on first use; existing quota is never silently inflated."""
+        if not shift_id or not shift_id.strip():
+            raise ValueError("shift_id must be non-empty")
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM shift_quota_ledger WHERE shift_id = ?", (str(shift_id),)
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO shift_quota_ledger VALUES (?,?,?,?,?,?,?,?)",
+                        (str(shift_id), _to_ticks(quota_volume_l), _to_ticks(quota_duration_min),
+                         0, 0, 0, "OPEN", _utc_now_iso()),
+                    )
+                elif (_from_ticks(row["quota_volume_ticks"]) < quota_volume_l - 1e-9
+                      or _from_ticks(row["quota_duration_ticks"]) < quota_duration_min - 1e-9):
+                    # A later team may only widen, never shrink, the shared quota.
+                    self._conn.execute(
+                        "UPDATE shift_quota_ledger SET quota_volume_ticks = ?, quota_duration_ticks = ?, "
+                        "updated_at = ? WHERE shift_id = ?",
+                        (max(int(row["quota_volume_ticks"]), _to_ticks(quota_volume_l)),
+                         max(int(row["quota_duration_ticks"]), _to_ticks(quota_duration_min)),
+                         _utc_now_iso(), str(shift_id)),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            return self.get_shift_ledger(shift_id)  # type: ignore[return-value]
+
+    def confirm_sortie_bookings(
+        self,
+        *,
+        shift_id: str,
+        team_id: str,
+        bookings: Sequence[dict[str, Any]],
+        quota_volume_l: float,
+        quota_duration_min: float,
+        weight_version: int,
+        allow_partial: bool = True,
+        commit_digest: str = "",
+    ) -> tuple[list[SortieBookingRecord], list[dict[str, Any]], ShiftQuotaLedger]:
+        """Atomically admit sortie reservations so the shared shift quota is never exceeded.
+
+        Bookings are evaluated in deterministic ``(-priority, sortie_id, booking_key)``
+        order under a single ``BEGIN IMMEDIATE`` transaction. Replays of an existing
+        ``booking_key`` return the original decision without double-counting capacity.
+        With ``allow_partial=False`` any overrun declines the whole batch and raises
+        :class:`CapacityQuotaError` without mutating the ledger.
+        """
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM shift_quota_ledger WHERE shift_id = ?", (str(shift_id),)
+                ).fetchone()
+                now = _utc_now_iso()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO shift_quota_ledger VALUES (?,?,?,?,?,?,?,?)",
+                        (str(shift_id), _to_ticks(quota_volume_l), _to_ticks(quota_duration_min),
+                         0, 0, 0, "OPEN", now),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM shift_quota_ledger WHERE shift_id = ?", (str(shift_id),)
+                    ).fetchone()
+                quota_v = max(int(row["quota_volume_ticks"]), _to_ticks(quota_volume_l))
+                quota_d = max(int(row["quota_duration_ticks"]), _to_ticks(quota_duration_min))
+                reserved_v = int(row["reserved_volume_ticks"])
+                reserved_d = int(row["reserved_duration_ticks"])
+                count = int(row["confirmed_sortie_count"])
+
+                ordered = sorted(
+                    bookings,
+                    key=lambda b: (
+                        -float(b.get("priority_score", 0.0)),
+                        str(b.get("sortie_id", "")),
+                        str(b.get("booking_key", "")),
+                    ),
+                )
+                accepted: list[SortieBookingRecord] = []
+                declined: list[dict[str, Any]] = []
+                new_rows: list[tuple[Any, ...]] = []
+                pending = {"v": reserved_v, "d": reserved_d, "n": count}
+
+                for item in ordered:
+                    key = str(item["booking_key"])
+                    vol_t, dur_t = _to_ticks(item["volume_l"]), _to_ticks(item["duration_min"])
+                    existing = self._conn.execute(
+                        "SELECT * FROM sortie_bookings WHERE booking_key = ?", (key,)
+                    ).fetchone()
+                    if existing is not None:
+                        rec = self._row_to_booking(existing)
+                        if rec.status == "ACTIVE":
+                            accepted.append(rec)
+                        else:
+                            declined.append({
+                                "booking_key": key, "sortie_id": rec.sortie_id,
+                                "reason": "booking_cancelled", "plot_codes": list(rec.plot_codes),
+                                "volume_l": rec.volume_l, "duration_min": rec.duration_min,
+                            })
+                        continue
+
+                    fit = pending["v"] + vol_t <= quota_v and pending["d"] + dur_t <= quota_d
+                    if fit:
+                        pending["v"] += vol_t
+                        pending["d"] += dur_t
+                        pending["n"] += 1
+                        rec = SortieBookingRecord(
+                            key, str(shift_id), str(team_id), str(item.get("sortie_id", "")),
+                            str(item.get("mission_query_id", "")),
+                            tuple(str(c) for c in item.get("plot_codes", ())),
+                            _from_ticks(vol_t), _from_ticks(dur_t),
+                            float(item.get("priority_score", 0.0)), "ACTIVE", now, None,
+                        )
+                        accepted.append(rec)
+                        new_rows.append((
+                            key, rec.shift_id, rec.team_id, rec.sortie_id, rec.mission_query_id,
+                            json.dumps(list(rec.plot_codes)), vol_t, dur_t, rec.priority_score,
+                            int(weight_version), "ACTIVE", now, None,
+                        ))
+                    else:
+                        reason = ("shift_volume_quota_exceeded"
+                                  if pending["v"] + vol_t > quota_v
+                                  else "shift_duration_quota_exceeded")
+                        declined.append({
+                            "booking_key": key, "sortie_id": str(item.get("sortie_id", "")),
+                            "reason": reason,
+                            "plot_codes": [str(c) for c in item.get("plot_codes", ())],
+                            "volume_l": _from_ticks(vol_t), "duration_min": _from_ticks(dur_t),
+                        })
+
+                if declined and not allow_partial:
+                    # All-or-nothing: decline the whole batch, leave the ledger untouched.
+                    raise CapacityQuotaError(
+                        f"shift {shift_id} quota exceeded; {len(declined)} sorties declined",
+                        shift_id=str(shift_id),
+                        declined_sorties=tuple(d["sortie_id"] for d in declined),
+                    )
+
+                if new_rows:
+                    self._conn.executemany(
+                        "INSERT INTO sortie_bookings VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", new_rows
+                    )
+                    self._conn.execute(
+                        "UPDATE shift_quota_ledger SET reserved_volume_ticks = ?, reserved_duration_ticks = ?, "
+                        "confirmed_sortie_count = ?, quota_volume_ticks = ?, quota_duration_ticks = ?, "
+                        "updated_at = ? WHERE shift_id = ?",
+                        (pending["v"], pending["d"], pending["n"], quota_v, quota_d, now, str(shift_id)),
+                    )
+                elif quota_v != int(row["quota_volume_ticks"]) or quota_d != int(row["quota_duration_ticks"]):
+                    self._conn.execute(
+                        "UPDATE shift_quota_ledger SET quota_volume_ticks = ?, quota_duration_ticks = ?, "
+                        "updated_at = ? WHERE shift_id = ?",
+                        (quota_v, quota_d, now, str(shift_id)),
+                    )
+                self._conn.execute("COMMIT")
+            except CapacityQuotaError:
+                self._conn.execute("ROLLBACK")
+                raise
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            ledger = self.get_shift_ledger(shift_id)
+            assert ledger is not None
+            return accepted, declined, ledger
+
+    def list_sortie_bookings(
+        self, shift_id: str | None = None, status: str | None = None, limit: int = 200
+    ) -> list[SortieBookingRecord]:
+        """Journal lookup used by reconciliation; rolled-back weights never void active bookings."""
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if shift_id is not None:
+                clauses.append("shift_id = ?")
+                params.append(str(shift_id))
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(str(status))
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, int(limit)))
+            rows = self._conn.execute(
+                f"SELECT * FROM sortie_bookings{where} ORDER BY accepted_at, booking_key LIMIT ?", params
+            ).fetchall()
+            return [self._row_to_booking(r) for r in rows]
+
+    def cancel_sortie_booking(self, booking_key: str, reason: str = "manual_release") -> ShiftQuotaLedger | None:
+        """Compensating release: void one active booking and return its capacity to the shift."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                row = self._conn.execute(
+                    "SELECT * FROM sortie_bookings WHERE booking_key = ?", (str(booking_key),)
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                if str(row["status"]) != "ACTIVE":
+                    self._conn.execute("COMMIT")
+                    return self.get_shift_ledger(str(row["shift_id"]))
+                shift_id = str(row["shift_id"])
+                now = _utc_now_iso()
+                self._conn.execute(
+                    "UPDATE sortie_bookings SET status = 'CANCELLED', rolled_back_at = ? WHERE booking_key = ?",
+                    (now, str(booking_key)),
+                )
+                self._conn.execute(
+                    "UPDATE shift_quota_ledger SET reserved_volume_ticks = MAX(0, reserved_volume_ticks - ?), "
+                    "reserved_duration_ticks = MAX(0, reserved_duration_ticks - ?), "
+                    "confirmed_sortie_count = MAX(0, confirmed_sortie_count - 1), updated_at = ? WHERE shift_id = ?",
+                    (int(row["volume_ticks"]), int(row["duration_ticks"]), now, shift_id),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            return self.get_shift_ledger(shift_id)
 
     def close(self) -> None:
         with self._lock:

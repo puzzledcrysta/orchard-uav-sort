@@ -38,6 +38,8 @@ class TestCliAndHttpApi(unittest.TestCase):
                 "/healthz",
                 "/routes",
                 "/api/orchard/sort",
+                "/api/orchard/schedule",
+                "/api/orchard/shift",
                 "/api/orchard/versions",
                 "/api/orchard/rollback",
                 "/api/orchard/audit",
@@ -150,6 +152,66 @@ class TestCliAndHttpApi(unittest.TestCase):
         self.assertEqual(data["benchmark"]["items"], 120)
         self.assertEqual(data["benchmark"]["batches"], 6)
         self.assertTrue(data["benchmark"]["memory_bounded_ok"])
+
+    def test_schedule_endpoint_plans_and_confirms_under_shared_quota(self) -> None:
+        cutoff = 1765200000
+        mission = build_synthetic_orchard_mission("API-SCHED", count=14, seed=71, cutoff_ts=cutoff)
+        base_payload = {
+            "candidates": [p.to_dict() for p in mission],
+            "cutoff_ts": cutoff,
+            "micro_batch_size": 3,
+            "shift_id": "API-SHIFT",
+            "capacity": {"tank_capacity_l": 20.0, "max_sorties_per_shift": 12},
+        }
+        code_plan, plan_res = self.app.dispatch(
+            "POST", "/api/orchard/schedule", json.dumps(base_payload).encode("utf-8")
+        )
+        self.assertEqual(code_plan, 200)
+        schedule = plan_res["schedule"]
+        self.assertGreater(schedule["sortie_count"], 0)
+        for sortie in schedule["sorties"]:
+            self.assertLessEqual(sortie["total_volume_l"], 20.0 + 1e-9)
+            self.assertLessEqual(sortie["total_duration_min"], 25.0 + 1e-9)
+
+        confirm_payload = {**base_payload, "confirm": True, "team_id": "TEAM-A"}
+        code_c, conf_res = self.app.dispatch(
+            "POST", "/api/orchard/schedule", json.dumps(confirm_payload).encode("utf-8")
+        )
+        self.assertEqual(code_c, 200)
+        confirmation = conf_res["confirmation"]
+        self.assertLessEqual(
+            confirmation["consumed_volume_l"], confirmation["volume_quota_l"] + 1e-6
+        )
+
+        code_s, shift_res = self.app.dispatch("GET", "/api/orchard/shift?shift_id=API-SHIFT")
+        self.assertEqual(code_s, 200)
+        self.assertEqual(shift_res["ledger"]["shift_id"], "API-SHIFT")
+        self.assertEqual(
+            len(shift_res["active_bookings"]), confirmation["accepted_sortie_count"]
+        )
+
+    def test_schedule_endpoint_rejects_empty_candidates(self) -> None:
+        code, body = self.app.dispatch(
+            "POST", "/api/orchard/schedule", json.dumps({"candidates": []}).encode("utf-8")
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("error", body)
+
+    def test_cli_schedule_and_schedule_bench_exit_zero(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["schedule", "--items", "30", "--batches", "4"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["batch_invariance"]["all_passed"])
+        self.assertGreater(data["schedule"]["sortie_count"], 0)
+
+        buf_b = io.StringIO()
+        with redirect_stdout(buf_b):
+            rc_b = cli_main(["schedule-bench", "--items", "120", "--batches", "6"])
+        self.assertEqual(rc_b, 0)
+        bench = json.loads(buf_b.getvalue())["benchmark"]
+        self.assertTrue(bench["within_two_x"])
 
 
 if __name__ == "__main__":

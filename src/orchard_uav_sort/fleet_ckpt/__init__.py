@@ -2,23 +2,30 @@
 
 from .contracts import (
     DEFAULT_FEATURE_WEIGHTS,
+    CapacityQuotaError,
     CommitRecord,
     FleetWeightVersion,
     OptimisticLockError,
     RollbackIsolationError,
+    ShiftQuotaLedger,
+    SortieBookingRecord,
     SortieCheckpoint,
     VersionNotFoundError,
     VetoedPlotRecord,
 )
-from .service import FleetCheckpointStore
+from .service import CAPACITY_TICK_SCALE, FleetCheckpointStore
 
 __all__ = [
+    "CAPACITY_TICK_SCALE",
+    "CapacityQuotaError",
     "CommitRecord",
     "DEFAULT_FEATURE_WEIGHTS",
     "FleetCheckpointStore",
     "FleetWeightVersion",
     "OptimisticLockError",
     "RollbackIsolationError",
+    "ShiftQuotaLedger",
+    "SortieBookingRecord",
     "SortieCheckpoint",
     "VersionNotFoundError",
     "VetoedPlotRecord",

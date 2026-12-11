@@ -63,6 +63,9 @@ class RankedSortieZone:
     wind_gust_ms: float
     veto_reason: str
 
+    def canonical_key(self) -> tuple[str, str]:
+        return (self.mission_query_id, self.plot_code)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
